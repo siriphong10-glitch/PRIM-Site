@@ -131,7 +131,7 @@ function fileRow_(id) {
 const FILE_ID = /^(ph|dw|dt|fl)[a-z0-9]{6,40}$/;
 function fileUp_(u, q) {
   const id = String(q.id), pid = String(q.pid || ''), b = String(q.b64 || ''); if (!FILE_ID.test(id) || !b) return { ok: false, error: 'ข้อมูลไฟล์ไม่ถูกต้อง' };
-  if (u.role === 'viewer' || (pid ? !site_ok_(u, pid) : u.role !== 'admin')) return { ok: false, error: 'forbidden' }; if (b.length * 0.75 > FILE_MAX + 4) return { ok: false, error: 'ไฟล์ใหญ่เกิน 20 MB' };
+  if (u.role === 'viewer' || (pid ? !site_ok_(u, pid) : !full_(u))) return { ok: false, error: 'forbidden' }; if (b.length * 0.75 > FILE_MAX + 4) return { ok: false, error: 'ไฟล์ใหญ่เกิน 20 MB' };
   const was = fileRow_(id); if (was) return was.by === u.username ? { ok: true } : { ok: false, error: 'forbidden' };
   const mime = /^[\w.+-]+\/[\w.+-]+$/.test(String(q.mime)) ? String(q.mime) : 'application/octet-stream', name = String(q.name || id).replace(/[\\\/:*?"<>|\u0000-\u001f]+/g, '_').slice(0, 160);
   const f = folder_(pid).createFile(Utilities.newBlob(Utilities.base64Decode(b), mime, name));
@@ -240,10 +240,18 @@ function progress_(u, q) {
   const ts = write_(key, p, u.username, false); log_(u.username, 'progress', key + '#' + t.id + ' ' + from + '→' + t.pct);
   return { ok: true, doc: { key: key, updatedAt: ts, updatedBy: u.username, deleted: false, data: p } };
 }
+// ร่างแผนเริ่มต้นของโครงการที่ผู้ควบคุมงานคนนี้สร้างเอง และยังไม่ได้ส่งให้คนกลางอนุมัติ
+const drOwn_ = (u, p) => u.role === 'manager' && isSite_(p) && !p.draftOf && !!p.mk && p.mk === u.username && (p.sv || {}).state === 'draft' && !arr_((p.sv || {}).base).length;
+function mgrKeep_(u, old, d) { // สิ่งที่ผู้ควบคุมงานกำหนดเองไม่ได้: ผู้ใช้ภายนอก ความก้าวหน้า สถานะการจ่ายเงิน และการแก้ไขสัญญา
+  if (!isSite_(d) || d.draftOf) return 'forbidden'; if (!String(d.name || '').trim()) return 'กรุณาระบุชื่อโครงการ'; d.guests = arr_(old && old.guests);
+  const c = d.contract = Object.assign({}, d.contract); c.ext = []; c.inst = arr_(c.inst).map(x => { const o = Object.assign({}, x); ['st', 'at', 'ded'].forEach(k => delete o[k]); return o; }); const f = finClean_(c.fin || {}); if (typeof f === 'string') return f; c.fin = f;
+  const was = {}; arr_(old && old.tasks).forEach(t => { was[t.id] = t; }); arr_(d.tasks).forEach(t => { const o = was[t.id] || {}; t.pct = +o.pct || 0; t.actualStart = o.actualStart || ''; t.actualFinish = o.actualFinish || ''; if (o.dp) t.dp = o.dp; else delete t.dp; }); return '';
+}
 function set_(u, q) {
   const key = String(q.key), del = q.action === 'delete', isP = key.indexOf('projects/') === 0; const ex = doc_(key); const old = ex && !ex.deleted ? ex.data : null;
   const con = !!old && conPlan_(u, old) && isP && !del;
-  if (u.role !== 'admin') return { ok: false, error: 'forbidden' };   // แผนหลักและข้อมูลโครงการ: เฉพาะคนกลาง
+  const mgr = isP && !del && (old ? drOwn_(u, old) : u.role === 'manager' && !ex); // ผู้ควบคุมงานสร้างโครงการได้ และแก้ได้เฉพาะร่างแผนเริ่มต้นของโครงการที่ตัวเองสร้าง
+  if (u.role !== 'admin' && !mgr) return { ok: false, error: 'forbidden' };
   if (del) { const ts = write_(key, null, u.username, true); log_(u.username, 'delete', key); return { ok: true, updatedAt: ts }; }
   if (!q.data || typeof q.data !== 'object') return { ok: false, error: 'bad_data' };
   // กันบันทึกทับ: ถ้ามีคนอื่นบันทึกหลังจากที่เครื่องนี้โหลดไป ให้ส่งข้อมูลล่าสุดกลับไปรวมก่อน
@@ -251,6 +259,8 @@ function set_(u, q) {
   if (ex && Number(q.base) !== ex.updatedAt) return { ok: true, conflict: true, doc: view_(u, ex) };
   const data = con ? conMerge_(old, q.data) : q.data;
   if (isP) {
+    if (mgr) { const er = mgrKeep_(u, old, data); if (er) return { ok: false, error: er }; }
+    if (old ? old.mk : u.username) data.mk = old ? old.mk : u.username; else delete data.mk;
     siteKeep_(u, old, data);
     const was = {}; arr_(old && old.tasks).forEach(t => { was[t.id] = t; });
     arr_(data.tasks).forEach(t => { const o = was[t.id]; if (o && o.plog) t.plog = o.plog; else delete t.plog; const a = pctOf_(o), b = pctOf_(t); if (t.type !== 'summary' && a !== b) plog_(t, u, a, b); });
@@ -353,7 +363,7 @@ const staff_ = () => users_().filter(x => x.active && (x.role === 'admin' || x.r
 function docsGuard_(u, o, n) {
   const J = x => JSON.stringify(x === undefined ? null : x), adm = u.role === 'admin', full = full_(u), W = { contractor: 'con', designer: 'des', owner: 'own' }[u.role] || 'pfm', no = 'forbidden';
   if (!Array.isArray(n.docs) || !Array.isArray(n.flows)) return 'ข้อมูลเอกสารไม่ครบ';
-  if (!o) return adm || !n.docs.length && full ? '' : 'คนกลางต้องตั้งค่าเอกสารของโครงการก่อน';
+  if (!o) { if (adm) return ''; if (!full || n.docs.length || arr_(n.rq).length || Object.keys(n.au || {}).length) return 'คนกลางต้องตั้งค่าเอกสารของโครงการก่อน'; o = n; }
   if (!adm && ['flows', 'def', 'au', 'np', 'forms', 'wet', 'lg', 'on', 'ow', 'px', 'fx'].some(k => J(o[k]) !== J(n[k]))) return no;
   if (['px', 'fx'].some(k => !(n[k] >= 1 && n[k] <= 60))) return 'จำนวนวันต้องอยู่ระหว่าง 1 ถึง 60';
   const ow = arr_(n.ow); if (!ow.length || ow.length > 10 || ow.some((x, i) => x.w !== 'own' || x.g || !x.t || !(x.d >= 1) || (i && x.t === ow[i - 1].t) || (x.ck && (!x.ck.A || (!x.ck.C && !x.ck.D))))) return 'ขั้นตอนผู้ว่าจ้างไม่ถูกต้อง'; const exp = f => f.s.reduce((a, x) => a.concat(x.g ? ow : [x]), []);
@@ -554,7 +564,7 @@ function site_(u, q) {
   const full = full_(u), con = u.role === 'contractor', who = u.displayName || u.username, now = Date.now(), byId = {}; leaf_(p).forEach(t => { byId[t.id] = t; });
   const txt = (x, n) => String(x || '').trim().slice(0, n || 500);
   const done = extra => { p.updatedAt = now; const ts = write_(key, p, u.username, false); log_(u.username, 'site_' + op, key + (extra ? ' ' + extra : '')); return { ok: true, doc: view_(u, { key: key, updatedAt: ts, updatedBy: u.username, deleted: false, data: p }) }; };
-  if (['planSend', 'planReturn', 'planApprove', 'revise', 'amend', 'discard', 'reqClose'].indexOf(op) >= 0 && u.role !== 'admin') return bad('แก้แผนหลักและสัญญาได้เฉพาะคนกลาง');
+  if (['planSend', 'planReturn', 'planApprove', 'revise', 'amend', 'discard', 'reqClose'].indexOf(op) >= 0 && u.role !== 'admin' && !(op === 'planSend' && drOwn_(u, p))) return bad('แก้แผนหลักและสัญญาได้เฉพาะคนกลาง');
   if (op === 'request') { if (!con || p.draftOf) return bad('forbidden'); if (!txt(q.reason)) return bad('กรุณาระบุเหตุผล'); const n = Math.round(Number(q.days) || 0); if (n < 0 || n > 3650) return bad('จำนวนวันไม่ถูกต้อง'); const k = q.kind === 'acc' ? 'acc' : 'con', ac = k === 'acc' ? accClean_(p, q.acc) : null; if (typeof ac === 'string') return bad(ac);
     sv.reqs = arr_(sv.reqs).concat([{ id: 'r' + now, at: now, by: who, kind: k, days: k === 'con' ? n : 0, value: k === 'con' ? Number(q.value) || 0 : 0, work: k === 'con' ? txt(q.work) : '', acc: ac || undefined, reason: txt(q.reason), s: 'new' }]); return done(); }
   if (op === 'reqClose') { const x = arr_(sv.reqs).find(z => z.id === q.id); if (!x || x.s !== 'new') return bad('ไม่พบคำขอ'); x.s = 'no'; x.note = txt(q.reason); return done(); }
